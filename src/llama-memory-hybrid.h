@@ -40,7 +40,8 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                 uint32_t   replay_window = 0);
 
     ~llama_memory_hybrid() = default;
 
@@ -83,6 +84,7 @@ public:
 
     llama_kv_cache * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
+    bool commit_tree(const llama_tree_batch & tree, int accepted);
 
 private:
     const llama_hparams & hparams;

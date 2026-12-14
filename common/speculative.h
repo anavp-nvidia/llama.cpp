@@ -29,6 +29,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+// return true if adaptive node selection (ANS) prunes the drafts
+bool common_speculative_has_ans(const common_speculative * spec);
+
 // validate and resolve the unconditional synthetic acceptance rates
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
 
@@ -73,13 +76,23 @@ struct common_speculative_draft_params {
     // the generated draft from the last _draft() call
     llama_tokens * result;
 
+    // probability of each proposed token, in draft order; ANS prunes the draft with it
+    std::vector<float> * result_p = nullptr;
+
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+    std::vector<int32_t> * tree_parents = nullptr; // includes the pending root
+    bool tree_hedge = false;
+    uint64_t tree_sampling_pos = 0; // logical position of the root, independent of KV cache shifts
 };
+
+// Save the selected verifier rows in the drafter's context, and update its request-local proposal history.
+bool common_speculative_commit_tree(common_speculative * spec, llama_seq_id seq,
+        const std::vector<int32_t> & path, llama_token bonus, float top_p);
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
 
@@ -93,7 +106,8 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
-void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+// replay: the verify replayed the accepted tokens after a checkpoint restore, so n_accepted counts one more token
+void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted, bool replay = false);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);

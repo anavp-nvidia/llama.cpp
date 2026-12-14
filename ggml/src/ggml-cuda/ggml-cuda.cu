@@ -1198,11 +1198,14 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+    // The caller groups destinations by buffer type.
+    [[maybe_unused]] bool same_device = true;
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
         if (!ggml_backend_buffer_is_cuda(src_buf)) {
             return false;
         }
+        same_device &= src_buf->buft == buffer->buft;
     }
 
 #ifdef GGML_CUDA_NO_PEER_COPY
@@ -1220,6 +1223,12 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 #endif
 
     ggml_cuda_set_device(dst_ctx->device);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (same_device && ggml_cuda_cpy_tensor_n(srcs, dsts, n_tensors)) {
+        return true;
+    }
+#endif
 
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
@@ -2145,6 +2154,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_ssm_conv(ctx, dst);
             break;
         case GGML_OP_SSM_SCAN:
+        case GGML_OP_SSM_SCAN_TREE:
             ggml_cuda_op_ssm_scan(ctx, dst);
             break;
         case GGML_OP_TOP_K:
@@ -2829,9 +2839,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
-            if (!graph->warmup_complete) {
-                // Warmup: need at least 2 calls with no property change on the 2nd call
-                if (!properties_changed) {
+            if (!properties_changed) {
+                if (graph->warmup_complete) {
+                    // Post-warmup: replay (capture if there are no instances)
+                    use_cuda_graph = true;
+                    cuda_graph_update_required = graph->instances.empty();
+                } else {
+                    // Warmup: need at least 2 calls with no property change on the 2nd call
                     graph->warmup_complete = true;
                     if (ggml_cuda_graph_debug_enabled()) {
                         GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
@@ -2839,19 +2853,26 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     use_cuda_graph = true;
                     cuda_graph_update_required = true;
                 }
-                // else: properties changed or first call - execute directly (use_cuda_graph stays false)
-            } else {
-                // Post-warmup: normal CUDA graph operation
-                if (properties_changed) {
-                    // Properties changed - reset warmup, execute directly until stable again
-                    graph->warmup_complete = false;
-                    if (ggml_cuda_graph_debug_enabled()) {
-                        GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
-                    }
-                } else {
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = graph->instances.empty();
+            } else if (graph->n_replays >= 3) {
+                // Properties changed after 3+ replays (e.g. the KV cache view grew) - skip warmup, capture at once
+                use_cuda_graph = true;
+                cuda_graph_update_required = true;
+                if (ggml_cuda_graph_debug_enabled()) {
+                    GGML_LOG_DEBUG("%s: CUDA graph warmup skipped\n", __func__);
                 }
+            } else {
+                // Properties changed (or first call) - reset warmup, execute directly until stable again
+                if (graph->warmup_complete && ggml_cuda_graph_debug_enabled()) {
+                    GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                }
+                graph->warmup_complete = false;
+            }
+
+            // Count consecutive replays: an eager run or a capture sets the count to 0
+            if (use_cuda_graph && !cuda_graph_update_required) {
+                graph->n_replays++;
+            } else {
+                graph->n_replays = 0;
             }
         }
     }
@@ -3576,6 +3597,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q8_0:
                     case GGML_TYPE_MXFP4:
                     case GGML_TYPE_NVFP4:
+                    case GGML_TYPE_PRQ2:
+                    case GGML_TYPE_PRQ2_G32:
+                    case GGML_TYPE_PRQ2_G16:
+                    case GGML_TYPE_PRQ1:
+                    case GGML_TYPE_PRQ3:
+                    case GGML_TYPE_PRQ3_G16:
                     case GGML_TYPE_F8_E4M3:
                     case GGML_TYPE_Q2_K:
                     case GGML_TYPE_Q3_K:
@@ -3631,7 +3658,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                         return true;
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_MXFP4:
-                        // 32-value sub-blocks, the row size does not guarantee
+                    case GGML_TYPE_PRQ2:
+                    case GGML_TYPE_PRQ2_G32:
+                    case GGML_TYPE_PRQ2_G16:
+                    case GGML_TYPE_PRQ1:
+                    case GGML_TYPE_PRQ3:
+                    case GGML_TYPE_PRQ3_G16:
+                        // blocks smaller than QK_K, the row size does not guarantee
                         // the QK_K super-blocks the get_rows kernel iterates on
                         return op->src[0]->ne[0] % QK_K == 0;
                     default:
@@ -3832,9 +3865,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
                    (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16) &&
                    (op->type         == GGML_TYPE_F32 || op->type         == GGML_TYPE_F16);
+        case GGML_OP_SSM_SCAN_TREE:
         case GGML_OP_SSM_SCAN: {
-            // every input except ids is read as F32
-            for (int i = 0; i < 6; ++i) {
+            // Every input except ids (or the pending count in replay mode) is read as F32.
+            const bool replay = op->src[9] != nullptr;
+            for (int i = 0; i < (replay ? 9 : 6); ++i) {
                 if (op->src[i]->type != GGML_TYPE_F32) {
                     return false;
                 }
@@ -3847,7 +3882,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 const int64_t d_state = op->src[0]->ne[0];
                 return (d_state == 64 || d_state == 96 || d_state == 128 || d_state == 256) && op->src[0]->ne[1] % 16 == 0;
             } else {
-                if (K > 1) {
+                if (K > 1 || replay) {
                     return false;
                 }
 

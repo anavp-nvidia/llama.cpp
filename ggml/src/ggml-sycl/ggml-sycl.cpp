@@ -1194,7 +1194,7 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         //todo. it's dirty solutino to walkaroud known issue:device2device cross GPUs.
         dev2dev_memcpy(dst_ctx->device, *stream_dst, src_ctx->device, *stream_src, dst->data, src->data, size);
 
-//todo, it's known issue：error in device2device cross GPUs. reused when the issue is fixed. DON"T remove
+//todo, it's known issueï¼šerror in device2device cross GPUs. reused when the issue is fixed. DON"T remove
 #if 0
         SYCL_CHECK(CHECK_TRY_ERROR((*stream).memcpy(
             (char *)dst->data, (const char *)src->data, size).wait()));
@@ -7780,7 +7780,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                     return false;
                 }
 
-                if (src0_type == GGML_TYPE_TQ2_0 || src0_type == GGML_TYPE_TQ1_0 || src0_type == GGML_TYPE_PTQ1_0) {
+                if (src0_type == GGML_TYPE_TQ2_0 || src0_type == GGML_TYPE_TQ1_0 || src0_type == GGML_TYPE_PTQ1_0 ||
+                    src0_type == GGML_TYPE_PRQ2  || src0_type == GGML_TYPE_PRQ2_G32 || src0_type == GGML_TYPE_PRQ2_G16 ||
+                    src0_type == GGML_TYPE_PRQ1  || src0_type == GGML_TYPE_PRQ3     || src0_type == GGML_TYPE_PRQ3_G16) {
                     return false;
                 }
 
@@ -7980,7 +7982,13 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
 
                 if (src0_type == GGML_TYPE_TQ2_0 || src1_type == GGML_TYPE_TQ2_0 ||
                     src0_type == GGML_TYPE_TQ1_0 || src1_type == GGML_TYPE_TQ1_0 ||
-                    src0_type == GGML_TYPE_PTQ1_0 || src1_type == GGML_TYPE_PTQ1_0) {
+                    src0_type == GGML_TYPE_PTQ1_0 || src1_type == GGML_TYPE_PTQ1_0 ||
+                    src0_type == GGML_TYPE_PRQ2  || src1_type == GGML_TYPE_PRQ2 ||
+                    src0_type == GGML_TYPE_PRQ2_G32 || src1_type == GGML_TYPE_PRQ2_G32 ||
+                    src0_type == GGML_TYPE_PRQ2_G16 || src1_type == GGML_TYPE_PRQ2_G16 ||
+                    src0_type == GGML_TYPE_PRQ1  || src1_type == GGML_TYPE_PRQ1 ||
+                    src0_type == GGML_TYPE_PRQ3  || src1_type == GGML_TYPE_PRQ3 ||
+                    src0_type == GGML_TYPE_PRQ3_G16 || src1_type == GGML_TYPE_PRQ3_G16) {
                     return false;
                 }
 
@@ -8120,7 +8128,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_ARANGE:
             return op->type == GGML_TYPE_F32;
         case GGML_OP_SSM_SCAN:
-            if (op->src[3]->ne[0] == 1) {
+            if (ggml_get_op_params_i32(op, 1) == 0 && op->src[3]->ne[0] == 1) {
                 // Mamba2
                 // (kernel only supports (d_state == 128 || d_state == 256) && d_head % WARP_SIZE == 0)
                 return (op->src[0]->ne[0] == 128 || op->src[0]->ne[0] == 256) && op->src[0]->ne[1] % WARP_SIZE == 0;
@@ -8554,7 +8562,7 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
 
     // BF16 large path: 6 SYCL submissions per allreduce, but the
     // cross-device memcpy is HALF the bytes. Pure bit-shift
-    // conversion (no rounding) — matches ggml's truncating fp32->bf16.
+    // conversion (no rounding) â€” matches ggml's truncating fp32->bf16.
     uint16_t * outbox0 = (uint16_t *) buf0;
     uint16_t * inbox0  = outbox0 + nelem;
     uint16_t * outbox1 = (uint16_t *) buf1;

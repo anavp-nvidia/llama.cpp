@@ -2549,7 +2549,8 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         return t;
     }
     const ggml_op op = llm_tensor_info_for(tn.tensor).op;
-    if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
+    // the token embedding scale is applied after get_rows and to a tied output
+    if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID && tn.tensor != LLM_TENSOR_TOKEN_EMBD) {
         return t;
     }
     if (t == nullptr && !(flags & llama_model_loader::TENSOR_SKIP)) {
@@ -3453,7 +3454,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             cparams.n_seq_max,
                             cparams.n_rs_seq,
                             false,
-                            nullptr);
+                            nullptr,
+                            cparams.ssm_replay_window);
                 } else if (llm_arch_is_hybrid(arch) && !mtp_on_hybrid_qwen && !mtp_on_hybrid_nemotron) {
                     // The main difference between hybrid architectures is the
                     // layer filters, so pick the right one here
@@ -3572,7 +3574,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                            /* replay_window     */ cparams.ssm_replay_window);
                     }
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;
@@ -3728,6 +3731,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.prefer_lilicorr             =*/ false,
     };
 
     return result;
@@ -3784,6 +3788,7 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
         case llama_model_dflash::VARIANT_DFLASH2:  return LLAMA_DFLASH_VARIANT_DFLASH2;
         case llama_model_dflash::VARIANT_DSPARK:   return LLAMA_DFLASH_VARIANT_DSPARK;
         case llama_model_dflash::VARIANT_LILICORR: return LLAMA_DFLASH_VARIANT_LILICORR;
+        case llama_model_dflash::VARIANT_LITETREE: return LLAMA_DFLASH_VARIANT_LITETREE;
     }
 
     return LLAMA_DFLASH_VARIANT_NONE;

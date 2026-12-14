@@ -159,6 +159,12 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PRQ2          = 43, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PRQ2_G32      = 44, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PRQ2_G16      = 45, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PRQ1          = 46, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PRQ3          = 47, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PRQ3_G16      = 48, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
@@ -236,6 +242,7 @@ extern "C" {
         LLAMA_DFLASH_VARIANT_DFLASH2  = 1,
         LLAMA_DFLASH_VARIANT_DSPARK   = 2,
         LLAMA_DFLASH_VARIANT_LILICORR = 3,
+        LLAMA_DFLASH_VARIANT_LITETREE = 4,
     };
 
     // TODO: simplify (https://github.com/ggml-org/llama.cpp/pull/9294#pullrequestreview-2286561979)
@@ -366,6 +373,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool prefer_lilicorr; // select LiLiCorr when a DFlash model contains both LiLiCorr and LiteTree heads
     };
 
     struct llama_sampler_seq_config {
@@ -427,6 +435,9 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+
+        bool use_replayssm;         // replay Mamba-2 inputs [EXPERIMENTAL]
+        uint16_t ssm_replay_window; // 0 = rollback only, 1..32 = also buffer inputs across rounds
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -1114,6 +1125,26 @@ extern "C" {
                              enum llama_process_type   type,
                               struct llama_batch_ext * batch);
 
+    // Evaluate up to eight candidate nodes in one Nemotron-H hybrid decoder pass.
+    // Use one sequence, one output per token, and consecutive positions starting
+    // immediately after its committed prefix. parents[0] = -1 and parents[i] < i.
+    // Set n_rs_seq to at least n_nodes - 1. After a successful decode,
+    // call llama_tree_commit before decoding again, clearing memory, or restoring state.
+    // accepted_node=0 keeps only the root input.
+    LLAMA_API int32_t llama_decode_tree(struct llama_context * ctx,
+                                       const struct llama_batch_ext * batch, const int32_t * parents);
+    // One verification row, nine unordered candidates. The ninth detects ties at the top-eight cutoff.
+    struct llama_tree_history_row {
+        float ids[9];
+        float logits[9];
+        float probabilities[9]; // normalized over the entire vocabulary
+    };
+    LLAMA_API void llama_set_tree_history(struct llama_context * ctx, bool enabled);
+    // Rows are in batch order, valid through commit and until the next decode or encode.
+    LLAMA_API const struct llama_tree_history_row * llama_get_tree_history(struct llama_context * ctx);
+
+    LLAMA_API int32_t llama_tree_commit(struct llama_context * ctx, int32_t accepted_node);
+
     // Set the number of threads used for decoding
     // n_threads is the number of threads used for generation (single token)
     // n_threads_batch is the number of threads used for prompt and batch processing (multiple tokens)
@@ -1188,6 +1219,23 @@ extern "C" {
     // If masked == true,  output the embeddings only for the tokens with batch.logits != 0
     // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
     LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
+
+    // For full, single-sequence LiteTree draft blocks,
+    // return normalized draft states in nextn rows 1..K. Row 0 contains [top_k token IDs,
+    // top_k log probabilities] for each draft position. Disables vocabulary-logit readback
+    // on these blocks. Zero disables the shortlist.
+    LLAMA_API bool llama_set_draft_shortlist(struct llama_context * ctx, int32_t top_k);
+
+    // Read the embedded depth-7 / top-20 LiteTree head's F32 calibration tensors.
+    // Output lengths: vocabulary size, 42, 7*21*20, 7, 7, 7, 7.
+    LLAMA_API bool llama_litetree_get_calibration(const struct llama_model * model, float * token_bias,
+            float * rank_bias, float * offsets, float * scale, float * outside, float * same, float * alpha);
+
+    // Evaluate the model's learned candidate scorer after request-local history lookup.
+    // Row-major inputs: [7, n_embd], [7, 20], [7, 21], [7, 21, 91], [7, 21, 20].
+    // result: [7, 21, 42] (pair interactions, candidate logits and two normalization parameters).
+    LLAMA_API bool llama_litetree_score(struct llama_context * ctx, const float * hidden, const llama_token * candidates,
+            const llama_token * parents, const float * features, const float * historical, float * result);
 
     // Select which appended NextN block the DECODER_MTP graph runs (offset past
     // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
@@ -1536,7 +1584,7 @@ extern "C" {
     /// @details XTC sampler as described in https://github.com/oobabooga/text-generation-webui/pull/6335
     LLAMA_API struct llama_sampler * llama_sampler_init_xtc        (float   p, float   t,     size_t min_keep, uint32_t seed);
 
-    /// @details Top n sigma sampling as described in academic paper "Top-nσ: Not All Logits Are You Need" https://arxiv.org/pdf/2411.07641
+    /// @details Top n sigma sampling as described in academic paper "Top-nÏƒ: Not All Logits Are You Need" https://arxiv.org/pdf/2411.07641
     LLAMA_API struct llama_sampler * llama_sampler_init_top_n_sigma(float   n);
 
     /// @details Mirostat 1.0 algorithm described in the paper https://arxiv.org/abs/2007.14966. Uses tokens instead of words.
@@ -1623,7 +1671,7 @@ extern "C" {
     /// before adaptive-p as the only other active sampler in the chain.
     ///
     /// @param target select tokens near this probability (valid range 0.0 to 1.0; negative = disabled)
-    /// @param decay  EMA decay for adaptation; history ≈ 1/(1-decay) tokens (valid range 0.0 - 0.99)
+    /// @param decay  EMA decay for adaptation; history â‰ˆ 1/(1-decay) tokens (valid range 0.0 - 0.99)
     /// @param seed   RNG seed
     ///
     /// ref: https://github.com/ggml-org/llama.cpp/pull/17927
