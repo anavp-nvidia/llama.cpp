@@ -5774,6 +5774,54 @@ struct test_ssm_conv_bias_silu : public test_case {
     }
 };
 
+struct test_ssm_conv_tree : public test_case {
+    static constexpr int channels = 10240;
+    const int nodes;
+    const bool share_windows;
+
+    test_ssm_conv_tree(int nodes, bool share_windows) : nodes(nodes), share_windows(share_windows) {}
+
+    std::string vars() override { return VARS_TO_STR2(nodes, share_windows); }
+    std::string op_desc(ggml_tensor *) override { return "SSM_CONV_TREE"; }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * history = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, 3 + nodes);
+        ggml_tensor * rows    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4*nodes);
+        ggml_tensor * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, channels);
+        ggml_tensor * bias    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, channels);
+        ggml_tensor * window  = ggml_reshape_3d(ctx, ggml_get_rows(ctx, history, rows), channels, 4, nodes);
+        window = ggml_cont(ctx, ggml_permute(ctx, window, 1, 0, 2, 3));
+        ggml_tensor * out = ggml_silu(ctx, ggml_add(ctx, ggml_ssm_conv(ctx, window, weights), bias));
+        if (share_windows) {
+            out = ggml_add(ctx, out, ggml_reshape_3d(ctx, ggml_sum_rows(ctx, window), channels, 1, nodes));
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> rows(4*nodes);
+                for (int node = 0; node < nodes; ++node) {
+                    int ancestor = node;
+                    for (int tap = 3; tap >= 0; --tap) {
+                        rows[4*node + tap] = 3 + ancestor;
+                        ancestor = ancestor > 0 ? (ancestor - 1)/2 : ancestor - 1;
+                    }
+                }
+                ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+
 // GGML_OP_CONCAT(conv_state, transpose(x), 0) + optional GGML_OP_CPY(state_out) + GGML_OP_SSM_CONV + optional GGML_OP_UNARY(SILU)
 struct test_ssm_conv_concat_fusion : public test_case {
     const ggml_type type;
@@ -7686,6 +7734,35 @@ struct test_mul_mat_id : public test_case {
 
     void reinit_perf_iter(ggml_context * ctx) override {
         init_mul_mat_id_ids(ctx, n_mats, skip);
+    }
+};
+
+// Routed PRQ down projection with a squared ReLU input and an optionally shared intermediate.
+struct test_mul_mat_id_relu_sqr : public test_mul_mat_id {
+    const int shared; // 1: ReLU, 2: square
+    const bool with_input_scale;
+
+    test_mul_mat_id_relu_sqr(int n_mats, int n_tokens, int shared = 0, bool skip = false, bool with_input_scale = false)
+        : test_mul_mat_id(GGML_TYPE_PRQ2, GGML_TYPE_F32, n_mats, 22, false, 256, n_tokens, 256,
+                          0, false, skip, 1), shared(shared), with_input_scale(with_input_scale) {}
+
+    std::string vars() override {
+        return test_mul_mat_id::vars() + ",relu_sqr=1," + VAR_TO_STR(shared) + "," + VAR_TO_STR(with_input_scale);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_RELU_SQR"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat_id::build_graph(ctx);
+        ggml_tensor * relu = ggml_relu(ctx, out->src[1]);
+        ggml_tensor * sqr = ggml_sqr(ctx, relu);
+        out->src[1] = sqr;
+        if (with_input_scale) {
+            out->src[4] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats);
+        }
+        return shared ? ggml_add(ctx, out, shared == 1 ? relu : sqr) : out;
     }
 };
 
@@ -17240,12 +17317,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true)); // Inkling 2 Mini
 
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
+    for (int nodes : {4, 5, 6, 7, 8}) {
+        test_cases.emplace_back(new test_ssm_conv_tree(nodes, false));
+    }
+    test_cases.emplace_back(new test_ssm_conv_tree(8, true));
+
+    test_cases.emplace_back(new test_mul_mat_id_relu_sqr(22, 8));
+    test_cases.emplace_back(new test_mul_mat_id_relu_sqr(320, 8, 0, true, true)); // strided top-k with both scale tensors
+    test_cases.emplace_back(new test_mul_mat_id_relu_sqr(32, 8, 1));
+    test_cases.emplace_back(new test_mul_mat_id_relu_sqr(32, 8, 2));
+    test_cases.emplace_back(new test_mul_mat_id_relu_sqr(32, 7));
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
+    test_cases.emplace_back(new test_moe_reduce(1024, 22, 8));
+    test_cases.emplace_back(new test_moe_reduce(1024, 22, 8, false, false, true));
+    test_cases.emplace_back(new test_moe_reduce(1024, 22, 8, false, true));
+    test_cases.emplace_back(new test_moe_reduce(1024, 22, 7));
     // BF16 experts (a BF16 MUL_MAT_ID result), with and without the expert scale
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, false, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true,  false, GGML_TYPE_BF16));

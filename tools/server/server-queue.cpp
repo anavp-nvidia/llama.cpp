@@ -25,6 +25,15 @@ static bool task_resets_idle_timer(server_task_type type) {
     return type != SERVER_TASK_TYPE_METRICS;
 }
 
+// A yield with no arriving tasks needs no worker handoff. A task posted during a
+// long decode still wakes the worker immediately. Both transitions share mutex_tasks.
+void server_queue::wake_worker_if_needed() {
+    if (worker.yielding && !worker.busy && !worker.exception && running && !queue_tasks.empty()) {
+        worker.busy = true;
+        worker.cv.notify_one();
+    }
+}
+
 int server_queue::post(server_task && task, bool front) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     GGML_ASSERT(task.id != -1);
@@ -43,6 +52,7 @@ int server_queue::post(server_task && task, bool front) {
     if (reset_timer) {
         time_last_task = ggml_time_ms();
     }
+    wake_worker_if_needed();
     condition_tasks.notify_one();
     return task_id;
 }
@@ -69,6 +79,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
     if (reset_timer) {
         time_last_task = ggml_time_ms();
     }
+    wake_worker_if_needed();
     condition_tasks.notify_one();
     return 0;
 }
@@ -109,6 +120,7 @@ void server_queue::pop_deferred_task(int id_slot) {
         }
     }
     time_last_task = ggml_time_ms();
+    wake_worker_if_needed();
     condition_tasks.notify_one();
 }
 
@@ -231,11 +243,10 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
 
     {
         std::unique_lock<std::mutex> lock(mutex_tasks);
-        GGML_ASSERT(!worker.busy && "yield_to_queue() cannot be nested");
-        worker.busy     = true;
+        GGML_ASSERT(!worker.yielding && !worker.busy && "yield_to_queue() cannot be nested");
         worker.yielding = true;
+        wake_worker_if_needed();
     }
-    worker.cv.notify_one();
 
     // run the work on the current thread, so that all ggml compute stays on the same thread
     std::exception_ptr exception;
@@ -250,10 +261,12 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
 
         // the yield is over, wait for the worker to finish its current task
         worker.yielding = false;
-        condition_tasks.notify_all();
-        condition_tasks.wait(lock, [&]{
-            return !worker.busy;
-        });
+        if (worker.busy) {
+            condition_tasks.notify_all();
+            condition_tasks.wait(lock, [&]{
+                return !worker.busy;
+            });
+        }
 
         // put the declined tasks back, keeping their order
         while (!queue_tasks_unhandled.empty()) {
